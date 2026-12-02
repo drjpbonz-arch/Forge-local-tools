@@ -4,6 +4,8 @@ Nineteen single-file Python tools for local, private media and data work: captur
 
 Python 3.10 or newer. Install a tool's third-party packages with pip as listed below; several also expect `ffmpeg`/`ffprobe` on the PATH.
 
+**Known issues.** Every tool here was tested against known answers on 1 December 2026, and the tests found problems. Read [KNOWN_ISSUES.md](KNOWN_ISSUES.md) before relying on a tool.
+
 ## The tools
 
 | folder | script | what it does | other uses | needs |
@@ -15,7 +17,7 @@ Python 3.10 or newer. Install a tool's third-party packages with pip as listed b
 | capture_station | `qwen_bench.py` | Benchmarks a local Ollama vision model vs ground-truth OCR — strict scoring, anti-hallucination prompting | Local-VLM OCR-accuracy benchmark harness | pillow, pillow_heif |
 | capture_station | `pdf_ocr_to_docx.py` | Converts no-text-layer scanned PDFs to .docx via local VLM, keeps page images alongside text | OCR a scanned PDF with a local vision model | pypdfium2, pillow, python-docx |
 | capture_station | `stamp_colophon.py` | Stamps CRediT-taxonomy authorship credit into .docx, marks human/AI-collaborative work | AI-collaboration authorship-disclosure stamping | python-docx |
-| capture_station | `make_aruco_placards.py` | Generates a print-ready, calibration-marked ArUco placard sheet (self-verifying print scale). FLAG: choose a corrected dictionary before use. | Generate your own printable fiducial markers with a built-in print-scale calibration check | numpy, opencv-python, pillow |
+| capture_station | `make_aruco_placards.py` | Generates a print-ready, calibration-marked ArUco placard sheet (self-verifying print scale). The default marker dictionary is a placeholder: choose a higher-margin one before real use (see the warning in the file). | Generate your own printable fiducial markers with a built-in print-scale calibration check | numpy, opencv-python, pillow |
 | blinding | `blinding_harness.py` | Blind-coding harness: strips the metadata inside JPEG and PNG files (EXIF, GPS, XMP, comments) and file times, randomizes order, seals a hashed code↔truth map, unblinds only after reads recorded | Blind measurement / reduce observer bias for any before/after image or data comparison | standard library |
 | audio_pipeline | `highlight_clip.py` | Finds the most 'musically dynamic' 6–10s window (loudness + spectral flux) and cuts a highlight clip | Auto-highlight-reel clip extractor for raw video / jam footage | numpy |
 | audio_pipeline | `clean_and_split.py` | Runs Demucs stem separation over a folder of tracks with CUDA auto-detect | Batch stem-separate a folder with Demucs | highlight_clip, torch |
@@ -25,11 +27,11 @@ Python 3.10 or newer. Install a tool's third-party packages with pip as listed b
 | audio_pipeline | `serve_audition.py` | Tiny stdlib static file server adding HTTP Range support + a POST-to-append-a-pick endpoint | 'Serve large media with Range support, stdlib only, no deps' reference | standard library |
 | media_organization | `extract_capture_dates.py` | Recovers true capture dates from EXIF/QuickTime when filesystem timestamps were reset by an iCloud export | Fix bogus filesystem dates using embedded media metadata | pillow, pillow_heif |
 | media_organization | `extract_thumbs.py` | Generates small preview thumbnails from a media catalog for manual classification | Cheap thumbnail generation for manual tagging | standard library |
-| media_organization | `backup_media.py` | Hash-verified single-copy-only backup — finds files on exactly one device, copies + re-verifies. Device keys forge/ssd_porsche are load-bearing. | 'Back up only what isn't already backed up, verify by hash' | standard library |
+| media_organization | `backup_media.py` | Hash-verified single-copy-only backup — finds files on exactly one device, copies + re-verifies. Edit the device-label table at the top of the file to match your own drives first. | 'Back up only what isn't already backed up, verify by hash' | standard library |
 | media_organization | `sanitize_manifest.py` | Copies only media rows out of a mixed manifest into the synced folder, leaves doc/PII rows local, and replaces user names in home-folder paths with `<user>` | 'Split a manifest so only the safe-to-sync rows sync' | standard library |
 
 ## Notes
-- `backup_media.py` keeps a small table of device labels (for example `forge`, `ssd_porsche`) that it matches against a catalogue's `source_label` values; rename them in both places together if you adapt it.
+- `backup_media.py` keeps a small table of device labels that it matches against a catalogue's `source_label` values; replace them with your own drive names, in both places together.
 - `make_aruco_placards.py` carries a boxed WARNING about the default ArUco dictionary; pick a higher-margin dictionary before real use.
 - `keyframe_gate.py` is a "cheap eyes, expensive brain" motion gate: it emits only the stable frames of a region of interest.
 - `captions.py` and `batch_captions.py` run faster-whisper locally; word-level timestamps are kept and pauses are never collapsed.
