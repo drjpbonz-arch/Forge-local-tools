@@ -2,6 +2,11 @@
 """
 blinding_harness.py — imaging blinding harness
 ================================================================
+Revision 2026-12-01: the earlier release copied image files unchanged, so EXIF, GPS,
+XMP, comments and file times passed into the "blinded" set. This revision strips them
+(JPEG and PNG) and adds the checks listed below; the seal / unblind protocol itself is
+unchanged. Known-answer tests: tests/test_blinding_harness.py.
+
 Enforces an objectivity protocol so a rater performs paired before/after image
 measurement WITHOUT seeing the capture date, phase, filename, or chronological
 order — removing the unconscious bias of knowing which image "should" look
@@ -9,29 +14,38 @@ better or worse.
 
 A "harness" here = a wrapper that holds the real task (measuring the images)
 inside a fixed set of conditions and won't let you break them. This one:
-  1. STRIPS every date/phase/filename cue,
+  1. STRIPS every date/phase/filename cue — including the cues hidden INSIDE the
+     image files: EXIF (capture date, GPS, camera serial, author), XMP, ICC and
+     other APPn segments and comments in JPEG; text, time and eXIf chunks in PNG.
+     Blinded copies get a fixed neutral file time. Other image formats are
+     refused unless --allow-unstripped is given (then they are copied as-is and
+     the receipt says so),
   2. RANDOMIZES the order (so sequence can't leak the timeline),
   3. relabels each item with a neutral code (Exam-A, Exam-B, …),
   4. SEALS the code->truth map behind a tamper-evident hash you can't quietly
      edit after the fact,
   5. refuses to UNBLIND until your reads are recorded — then re-attaches the
      truth and proves the seal was never altered.
+Before anything is written, every listed image must exist and the output folder
+must not already hold a seal (re-sealing would overwrite the key).
 
 Modes
 -----
   seal    --manifest items.csv --outdir blinded/ [--images-dir imgs/] [--seed N]
+          [--allow-unstripped]
   unblind --outdir blinded/ --reads reads.csv
   selftest                     # generates 13 mock items and round-trips them
 
 manifest.csv columns (any extra columns are treated as hidden truth):
-  item_id,filename,date,phase           # e.g. s1,IMG_2207.png,2022-05-13,before
+  item_id,filename,date,phase           # e.g. s1,IMG_0001.png,2000-01-01,before
 reads.csv columns (produced by the rater, keyed by the BLIND code):
   blind_code,<your measurements...>     # e.g. Exam-D,measure_1,measure_2, ...
 """
-import argparse, csv, hashlib, json, os, secrets, shutil, sys
+import argparse, csv, hashlib, json, os, secrets, struct, sys
 from datetime import datetime, timezone
 
 BLIND_ALPHABET = [f"Exam-{c}" for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"]
+NEUTRAL_MTIME = 946684800  # 2000-01-01T00:00:00Z, the same for every blinded file
 
 def _sha256(path):
     h = hashlib.sha256()
@@ -43,16 +57,115 @@ def _sha256(path):
 def _now():
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
+# --- metadata stripping (standard library only) --------------------------------
+# JPEG: keep only the segments needed to decode the picture. APP0 is kept only
+# when it is a JFIF header, APP14 only when it is the Adobe colour-transform flag;
+# every other APPn (EXIF, XMP, ICC, maker data) and every COM segment is dropped,
+# as is anything after the end-of-image marker.
+def strip_jpeg(data):
+    if data[:2] != b"\xff\xd8":
+        raise ValueError("not a JPEG (no start-of-image marker)")
+    out, i, n = bytearray(b"\xff\xd8"), 2, len(data)
+    while i < n:
+        if data[i] != 0xFF:
+            raise ValueError(f"malformed JPEG at byte {i}")
+        while i < n and data[i] == 0xFF:      # fill bytes
+            i += 1
+        if i >= n:
+            raise ValueError("truncated JPEG")
+        marker = data[i]; i += 1
+        if marker == 0xD9:                    # end of image: stop, drop any trailer
+            out += b"\xff\xd9"
+            return bytes(out)
+        if 0xD0 <= marker <= 0xD7 or marker == 0x01:
+            out += bytes([0xFF, marker]); continue
+        if i + 2 > n:
+            raise ValueError("truncated JPEG segment")
+        seglen = struct.unpack(">H", data[i:i + 2])[0]
+        seg = data[i:i + seglen]
+        if len(seg) != seglen or seglen < 2:
+            raise ValueError("truncated JPEG segment")
+        i += seglen
+        keep = True
+        if 0xE0 <= marker <= 0xEF:
+            keep = (marker == 0xE0 and seg[2:7] == b"JFIF\0") or (marker == 0xEE and seg[2:7] == b"Adobe")
+        elif marker == 0xFE:
+            keep = False
+        if keep:
+            out += bytes([0xFF, marker]) + seg
+        if marker == 0xDA:                    # start of scan: copy entropy-coded data
+            j = i
+            while j < n - 1 and not (data[j] == 0xFF and data[j + 1] not in (0x00, 0xFF) and not 0xD0 <= data[j + 1] <= 0xD7):
+                j += 1
+            out += data[i:j]
+            i = j
+    raise ValueError("JPEG has no end-of-image marker")
+
+# PNG: keep the chunks needed to draw the picture; drop tEXt/zTXt/iTXt, tIME,
+# eXIf, iCCP and every unknown ancillary chunk.
+PNG_KEEP = {b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"gAMA", b"cHRM", b"sRGB", b"sBIT", b"bKGD", b"pHYs"}
+
+def strip_png(data):
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    out, i = bytearray(data[:8]), 8
+    while i + 12 <= len(data):
+        ln = struct.unpack(">I", data[i:i + 4])[0]
+        kind = data[i + 4:i + 8]
+        end = i + 12 + ln
+        if end > len(data):
+            raise ValueError("truncated PNG chunk")
+        if kind in PNG_KEEP:
+            out += data[i:end]
+        i = end
+        if kind == b"IEND":
+            return bytes(out)
+    raise ValueError("PNG has no IEND chunk")
+
+STRIPPERS = {".jpg": strip_jpeg, ".jpeg": strip_jpeg, ".png": strip_png}
+
 # SEAL: shuffle items, assign neutral blind codes, write a truth-free worklist for
 # the rater, and lock the code->truth map inside a hash-sealed key + receipt.
-def seal(manifest, outdir, images_dir=None, seed=None):
+def seal(manifest, outdir, images_dir=None, seed=None, allow_unstripped=False):
     with open(manifest, newline="", encoding="utf-8") as f:
-        rows = list(csv.DictReader(f))
+        reader = csv.DictReader(f)
+        rows = list(reader)
+        fields = reader.fieldnames or []
     n = len(rows)
     if n == 0:
         sys.exit("manifest is empty")
     if n > len(BLIND_ALPHABET):
         sys.exit(f"only {len(BLIND_ALPHABET)} blind codes available; {n} exams given")
+    key_path = os.path.join(outdir, "_SEAL_KEY.local.json")
+    if os.path.exists(key_path):
+        sys.exit(f"{outdir} already holds a seal; refusing to overwrite its key. Use a new --outdir.")
+
+    # Validate every image BEFORE anything is written: it must exist and be strippable.
+    payloads = {}
+    if images_dir:
+        if "filename" not in fields:
+            sys.exit("--images-dir given but the manifest has no 'filename' column")
+        problems = []
+        for idx, row in enumerate(rows):
+            fn = row.get("filename") or ""
+            src = os.path.join(images_dir, fn)
+            if not fn or not os.path.isfile(src):
+                problems.append(f"missing image: {fn or '(blank filename)'}"); continue
+            ext = os.path.splitext(fn)[1].lower()
+            with open(src, "rb") as fh:
+                data = fh.read()
+            if ext in STRIPPERS:
+                try:
+                    payloads[idx] = STRIPPERS[ext](data)
+                except ValueError as e:
+                    problems.append(f"cannot strip {fn}: {e}")
+            elif allow_unstripped:
+                payloads[idx] = data
+            else:
+                problems.append(f"no metadata stripper for {ext or 'files without an extension'} ({fn}); "
+                                "convert to JPEG/PNG or pass --allow-unstripped")
+        if problems:
+            sys.exit("refusing to seal; nothing written:\n  " + "\n  ".join(problems))
 
     # cryptographically-strong shuffle; permutation recorded ONLY in the sealed key
     rng = secrets.SystemRandom() if seed is None else __import__("random").Random(seed)
@@ -67,17 +180,20 @@ def seal(manifest, outdir, images_dir=None, seed=None):
         os.makedirs(imgdir, exist_ok=True)
 
     key = {"created_utc": _now(), "n_exams": n, "map": []}
-    worklist = []
+    worklist, unstripped = [], []
     for present_pos, src_idx in enumerate(order):
         row = rows[src_idx]
         code = codes[present_pos]
         blind_img = ""
-        if images_dir and row.get("filename"):
-            ext = os.path.splitext(row["filename"])[1] or ".img"
+        if images_dir:
+            ext = os.path.splitext(row["filename"])[1].lower() or ".img"
             blind_img = f"{code}{ext}"
-            src = os.path.join(images_dir, row["filename"])
-            if os.path.exists(src):
-                shutil.copy2(src, os.path.join(imgdir, blind_img))
+            dst = os.path.join(imgdir, blind_img)
+            with open(dst, "wb") as fh:
+                fh.write(payloads[src_idx])
+            os.utime(dst, (NEUTRAL_MTIME, NEUTRAL_MTIME))
+            if ext not in STRIPPERS:
+                unstripped.append(blind_img)
         # worklist row carries the BLIND code + (optional) blinded image only — no truth
         worklist.append({"present_order": present_pos + 1, "blind_code": code,
                          "blinded_image": blind_img})
@@ -87,7 +203,6 @@ def seal(manifest, outdir, images_dir=None, seed=None):
 
     # write the sealed key first, then hash it, then write a receipt + worklist that
     # embed that hash. Editing the key later changes its hash -> unblind will refuse.
-    key_path = os.path.join(outdir, "_SEAL_KEY.local.json")
     with open(key_path, "w", encoding="utf-8") as f:
         json.dump(key, f, indent=2, sort_keys=True)
     key_hash = _sha256(key_path)
@@ -99,6 +214,8 @@ def seal(manifest, outdir, images_dir=None, seed=None):
     receipt = {
         "sealed_utc": key["created_utc"], "n_exams": n,
         "seal_key_sha256": key_hash,
+        "image_metadata": ("stripped (JPEG/PNG)" if not unstripped else
+                           f"NOT stripped for {len(unstripped)} file(s): {', '.join(sorted(unstripped))}"),
         "instructions": ("Digitize every Exam in blinded_worklist.csv order. Record reads "
                          "keyed by blind_code into reads.csv. Do NOT open _SEAL_KEY.local.json. "
                          "Then run: blinding_harness.py unblind --outdir . --reads reads.csv"),
@@ -110,6 +227,7 @@ def seal(manifest, outdir, images_dir=None, seed=None):
     print(json.dumps({"sealed": True, "n_exams": n, "outdir": outdir,
                       "seal_key_sha256": key_hash[:16] + "…",
                       "worklist": "blinded_worklist.csv",
+                      "image_metadata": receipt["image_metadata"],
                       "key_LOCAL_ONLY": "_SEAL_KEY.local.json (do not open/share until reads recorded)"},
                      indent=2))
 
@@ -159,11 +277,10 @@ def selftest():
     man = os.path.join(d, "exams.csv")
     with open(man, "w", newline="") as f:
         w = csv.writer(f); w.writerow(["exam_id", "filename", "date", "phase"])
-        dates = ["2022-05-13", "2022-11-07", "2023-06-26", "2024-01-09"]
+        dates = ["2000-01-01", "2000-02-01", "2000-03-01", "2000-04-01"]
         phases = ["before", "after", "baseline"]
-        k = 0
         for i in range(13):
-            w.writerow([f"c{i}", f"IMG_{1000+i}.png", dates[i % 4], phases[i % 3]]); k += 1
+            w.writerow([f"c{i}", f"IMG_{1000+i}.png", dates[i % 4], phases[i % 3]])
     out = os.path.join(d, "blinded")
     seal(man, out, seed=42)
     # simulate the reader recording measurements against the BLIND codes only
@@ -184,10 +301,12 @@ def main():
     sub = ap.add_subparsers(dest="mode", required=True)
     s = sub.add_parser("seal"); s.add_argument("--manifest", required=True); s.add_argument("--outdir", required=True)
     s.add_argument("--images-dir"); s.add_argument("--seed", type=int)
+    s.add_argument("--allow-unstripped", action="store_true",
+                   help="copy images in formats without a metadata stripper as-is (the receipt records it)")
     u = sub.add_parser("unblind"); u.add_argument("--outdir", required=True); u.add_argument("--reads", required=True)
     sub.add_parser("selftest")
     a = ap.parse_args()
-    if a.mode == "seal": seal(a.manifest, a.outdir, a.images_dir, a.seed)
+    if a.mode == "seal": seal(a.manifest, a.outdir, a.images_dir, a.seed, a.allow_unstripped)
     elif a.mode == "unblind": unblind(a.outdir, a.reads)
     elif a.mode == "selftest": selftest()
 
